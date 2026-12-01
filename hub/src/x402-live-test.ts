@@ -796,7 +796,60 @@ async function runTrafficPhase(phase: TrafficPhase, customers: number): Promise<
       console.error(`[x402-traffic] ${phase} failed ${email}: ${e?.message ?? e}`)
     }
   })
+  // A settle credits the payee's ledger but leaves the MUSDT as a UTXO at the
+  // payee's address. Sweep it back into the vault so the demo does not strand
+  // tokens outside the contract and force the hub wallet to keep funding.
+  await reclaimTrafficMusdt(flowId, adminToCrowd ? emails : [SELLER_EMAIL])
   return pays
+}
+
+/**
+ * Returns MUSDT sitting at the given accounts' addresses to the hub wallet.
+ * The vault is a contract address, so tokens cannot be sent to it directly;
+ * the hub wallet is the only place they can be pooled and re-credited from.
+ * Best effort: a failure here must not fail the traffic phase.
+ */
+async function reclaimTrafficMusdt(flowId: string, emails: string[]): Promise<void> {
+  const network = (process.env.ALEPHIUM_NETWORK ?? 'testnet') as 'devnet' | 'testnet' | 'mainnet'
+  web3.setCurrentNodeProvider(nodeUrl())
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const { loadDeployments } = require('my-contracts/deployments') as {
+    loadDeployments: (network: 'devnet' | 'testnet' | 'mainnet') => {
+      contracts: { MockUSDT: { contractInstance: { contractId: string } } }
+    }
+  }
+  const usdtId = loadDeployments(network).contracts.MockUSDT.contractInstance.contractId
+  const hubKey = process.env.HUB_ALPH_PRIVATE_KEY?.trim()
+  if (!hubKey) return
+  const hubAddress = new PrivateKeyWallet({ privateKey: hubKey }).address
+  const node = web3.getCurrentNodeProvider()
+
+  for (const email of emails) {
+    const user = findUserByEmail(email)
+    if (!user?.alphAddress || user.alphAddress === hubAddress) continue
+    try {
+      const res = await node.addresses.getAddressesAddressUtxos(user.alphAddress)
+      const list = Array.isArray(res) ? res : ((res as { utxos?: unknown[] }).utxos ?? [])
+      let balance = 0n
+      for (const u of list as { tokens?: { id: string; amount: string }[] }[]) {
+        for (const t of u.tokens ?? []) if (t.id === usdtId) balance += BigInt(t.amount)
+      }
+      if (balance <= 0n) continue
+      const wallet = walletForAddress(user.alphAddress, user.alphDerivationIndex ?? 0)
+      const result = await wallet.signAndSubmitTransferTx({
+        signerAddress: user.alphAddress,
+        destinations: [
+          { address: hubAddress, attoAlphAmount: DUST_AMOUNT, tokens: [{ id: usdtId, amount: balance }] }
+        ]
+      })
+      console.log(`[x402-traffic] reclaimed ${formatAtomicUsdt(balance)} MUSDT from ${email} tx=${result.txId}`)
+      note(flowId, 'reclaim', 'MUSDT returned to hub', `${email} ${formatAtomicUsdt(balance)}`, {
+        txId: result.txId
+      })
+    } catch (e: any) {
+      console.error(`[x402-traffic] reclaim failed ${email}: ${String(e?.message).slice(0, 80)}`)
+    }
+  }
 }
 
 export function startTrafficLoop(): void {
