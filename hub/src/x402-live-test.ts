@@ -279,6 +279,13 @@ function formatAtomicUsdt(atomic: string | bigint): string {
 /** Fixed demo price: 1 USDT per x402 pay. */
 const DEMO_PRICE_ATOMIC = '1000000'
 
+/**
+ * A settle debits only `amount` from the buyer's vault; the x402 fee is a
+ * ledger charge. So a vault holding `amount` is already enough, and topping up
+ * for the fee on every pay drains the hub wallet for no reason.
+ */
+const VAULT_TOPUP_SLACK = 10_000n
+
 function demoPriceAtomic(): string {
   return DEMO_PRICE_ATOMIC
 }
@@ -568,7 +575,13 @@ async function ensureVaultMusdt(
 ): Promise<void> {
   const have = await withTimeout(readVaultBalance(address), 20000, 'vaultBalance')
   if (have >= need) return
-  const topUp = need - have
+  // A settle moves `amount` from buyer to seller but the buyer also owes the
+  // x402 fee, so the vault is always a hair short and would top up on every
+  // pay. Treat a balance within the fee of `need` as sufficient: the settle
+  // only debits `amount`, and the fee is charged on the ledger, not the vault.
+  const shortfall = need - have
+  if (shortfall <= VAULT_TOPUP_SLACK) return
+  const topUp = shortfall
   console.log(`[x402-volume] creditFromHub ${email} ${formatAtomicUsdt(topUp)} MUSDT`)
   note(
     flowId,
@@ -745,14 +758,13 @@ export async function runCrowdFill(opts: {
 let trafficTimer: ReturnType<typeof setInterval> | undefined
 
 /**
- * Demo traffic rotates through three phases so the dashboard shows both
- * directions of flow instead of a one-way drain into admin:
+ * Demo traffic alternates two phases so the dashboard shows both directions
+ * of flow instead of a one-way drain into admin:
  *   0 → each crowd account pays admin 1 USDT
  *   1 → admin pays each crowd account 1 USDT
- *   2 → each crowd account pays admin 1 USDT again
- * The phase advances once per interval, so a full cycle takes three hours.
+ * The phase advances once per interval, so a full cycle takes two hours.
  */
-const TRAFFIC_PHASES = ['crowd_to_admin', 'admin_to_crowd', 'crowd_to_admin'] as const
+const TRAFFIC_PHASES = ['crowd_to_admin', 'admin_to_crowd'] as const
 type TrafficPhase = (typeof TRAFFIC_PHASES)[number]
 
 let trafficPhaseIndex = 0
